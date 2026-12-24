@@ -139,6 +139,27 @@ fn settings_with_a_byte_order_mark_survive_a_save() {
     assert_eq!(parse_proxyconfig_ini(&path).unwrap().listen_port, 6790);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_save_never_replaces_settings_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("proxyconfig.ini");
+    std::fs::write(&path, "[DEFAULT]\nlisten_port = 6790\nmine = kept\n").unwrap();
+    let allow = |mode| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    allow(0o200);
+    // Root reads it all the same, and saves without losing anything.
+    let _ = write_proxyconfig_ini(&path, &ConfigFileV1::default());
+    allow(0o600);
+
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("mine = kept"));
+}
+
 #[test]
 fn accounts_load_from_the_files_v1_accepted() {
     let dir = TempDir::new().unwrap();
