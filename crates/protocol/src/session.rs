@@ -2,7 +2,7 @@ use crate::combined::CombinedPacket;
 use crate::fragment::FragmentAssembler;
 use crate::login::AppOp;
 use crate::server_list::{build_server_list_response, parse_server_list, P99_SERVER_PREFIXES};
-use crate::soe::{get_sequence, set_sequence, TransportOp};
+use crate::soe::{build_ack, get_sequence, set_sequence, TransportOp};
 
 /// Whether sequence `a` comes after `b`. Sequences are 16-bit and wrap at
 /// 65,536; a difference of up to half the range counts forward, as the
@@ -10,6 +10,18 @@ use crate::soe::{get_sequence, set_sequence, TransportOp};
 /// T-d).
 fn seq_is_after(a: u16, b: u16) -> bool {
     a != b && a.wrapping_sub(b) <= 0x7fff
+}
+
+/// What a numbered packet from the login server is to the proxy.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServerPacket {
+    /// The next one.
+    Next,
+    /// One the proxy has taken before, and the ACK the server still waits for.
+    /// The client can't give it: it never sees the repeat.
+    Repeated([u8; 4]),
+    /// One behind a missing one. The server sends both again.
+    Early,
 }
 
 #[derive(Debug, Default)]
@@ -73,10 +85,17 @@ impl ProxySessionState {
         set_sequence(buf, offset, cur.wrapping_add(delta));
     }
 
-    pub fn note_suppressed_server_packet(&mut self, server_seq: u16) {
-        let next = server_seq.wrapping_add(1);
-        if seq_is_after(next, self.seq_from_server) {
-            self.seq_from_server = next;
+    /// Takes the login server's packets once and in order. The server sends a
+    /// packet again until it is acknowledged, and EQEmu's sends all that wait
+    /// for that again after every ACK, so most arrive more than once.
+    pub fn receive(&mut self, server_seq: u16) -> ServerPacket {
+        if server_seq == self.seq_from_server {
+            self.seq_from_server = server_seq.wrapping_add(1);
+            ServerPacket::Next
+        } else if seq_is_after(server_seq, self.seq_from_server) {
+            ServerPacket::Early
+        } else {
+            ServerPacket::Repeated(build_ack(self.seq_from_server.wrapping_sub(1)))
         }
     }
 
@@ -84,60 +103,20 @@ impl ProxySessionState {
         self.cs_offset = self.cs_offset.wrapping_add(1);
     }
 
-    pub fn recv_combined(
-        &mut self,
-        buf: &mut [u8],
-        start_index: usize,
-        length: Option<usize>,
-    ) -> Vec<u8> {
-        let len = length.unwrap_or(buf.len().saturating_sub(start_index));
-        if let Ok(combined) = CombinedPacket::parse(buf, start_index, Some(len)) {
-            for sub in &combined.subs {
-                match sub.transport_op {
-                    x if x == TransportOp::Ack as u16 => self.adjust_server_ack(buf, sub.offset),
-                    x if x == TransportOp::Packet as u16 => {
-                        self.rewrite_server_packet_seq(buf, sub.offset)
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if start_index == 0 && len == buf.len() {
-            buf.to_vec()
-        } else {
-            buf[start_index..start_index + len].to_vec()
-        }
-    }
-
-    pub fn recv_packet(&mut self, buf: &mut [u8], start_index: usize, _length: Option<usize>) {
-        self.rewrite_server_packet_seq(buf, start_index);
-    }
-
-    fn rewrite_server_packet_seq(&mut self, buf: &mut [u8], offset: usize) {
-        let server_seq = get_sequence(buf, offset);
-        set_sequence(buf, offset, self.seq_to_client);
+    /// Gives a packet from the server its number for the client.
+    pub fn number_for_client(&mut self, packet: &mut [u8]) {
+        set_sequence(packet, 0, self.seq_to_client);
         self.seq_to_client = self.seq_to_client.wrapping_add(1);
-        if server_seq == self.seq_from_server {
-            self.seq_from_server = self.seq_from_server.wrapping_add(1);
-        }
     }
 
-    pub fn recv_fragment(
-        &mut self,
-        buf: &[u8],
-        start_index: usize,
-        length: Option<usize>,
-    ) -> Option<Vec<u8>> {
-        let len = length.unwrap_or(buf.len().saturating_sub(start_index));
-        let raw = &buf[start_index..start_index + len];
-        let server_seq = get_sequence(raw, 0);
-        self.seq_from_server = server_seq.wrapping_add(1);
-
+    /// Adds the server's next fragment. Returns the filtered server list for
+    /// the client with the last one.
+    pub fn recv_fragment(&mut self, raw: &[u8]) -> Option<Vec<u8>> {
         if !self.fragment_assembler.is_active() && raw.len() >= 10 {
             self.pending_app_opcode = Some(u16::from_le_bytes([raw[8], raw[9]]));
         }
 
-        if let Some(assembled) = self.fragment_assembler.add(server_seq, raw) {
+        if let Some(assembled) = self.fragment_assembler.add(get_sequence(raw, 0), raw) {
             let app_opcode = self.pending_app_opcode.take();
             self.fragment_assembler.reset();
             if app_opcode != Some(AppOp::ServerListResponse as u16) {

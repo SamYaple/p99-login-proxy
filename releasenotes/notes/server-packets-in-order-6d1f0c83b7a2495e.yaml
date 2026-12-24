@@ -1,0 +1,2 @@
+fixes:
+  - "The server list in EQ no longer misses updates, comes late or stays empty when a network packet is lost, late or repeated."

@@ -31,6 +31,8 @@ The native app matches the Python PySide6 reference for user-visible behavior:
 | Themes | Dark/light checkbox only | Nine named themes + system default; title bar follows palette |
 | SSO Accounts | Aliases/Tags sub-tabs only sort in Python by implicit order | Accounts, Aliases, Tags, and Characters columns are sortable |
 | Log scrollback | 5000 lines/level in UI buffer | Same 5000-line fetch from backend log store |
+| Repeated login server packets | EQ gets each copy under a new number; a late fragment starts a list that never ends | Each packet is taken once and in order. The proxy acknowledges the repeats, and one behind a missing one waits for the server to send it again |
+| Session numbering restarts | With every answer to a session request, and after 60 seconds without a packet from EQ | With a new session only |
 
 ## Intentional deviations
 
@@ -55,7 +57,6 @@ The native app matches the Python PySide6 reference for user-visible behavior:
 - DES-CBC null padding, login credential NUL framing
 - SSO bad-password retry: suppress LoginAccepted, forward other Combined subs, ACK, inject replay once
 - Server-list filter prefixes: `project 1999`, `an interesting`
-- Fragment reassembly is retransmission-safe: duplicate sequences are idempotent, gaps block completion, and sequence wraparound is supported.
 - Local character CSV schema (20-column flat format)
 - EQ launch with `patchme` argument; optional Windows elevation when **as Admin** is checked; Linux launches via `wine`
 - Log/inventory watchers update both SSO websocket and `local_characters.csv` for tracked local characters

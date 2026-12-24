@@ -24,7 +24,7 @@ fn capture_fragments_filter_to_p99_servers() {
     let mut state = ProxySessionState::default();
     let mut filtered_packet = None;
     for raw in &frags {
-        if let Some(out) = state.recv_fragment(raw, 0, None) {
+        if let Some(out) = state.recv_fragment(raw) {
             filtered_packet = Some(out);
             break;
         }

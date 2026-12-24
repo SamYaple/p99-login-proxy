@@ -2,6 +2,7 @@
 //! Titanium client compares them (from the program: titanium-login-l1-part1,
 //! T-d). These tests cross 65,535 in both directions.
 
+use protocol::session::ServerPacket;
 use protocol::soe::get_sequence;
 use protocol::{build_ack, wrap_app_packet, ProxySessionState};
 
@@ -11,14 +12,12 @@ fn server_packets_and_client_acks_cross_the_wrap() {
     state.seq_to_client = 65_535;
     state.seq_from_server = 65_535;
 
-    let mut last = wrap_app_packet(65_535, &[0x16, 0x00]);
-    state.recv_packet(&mut last, 0, None);
-    assert_eq!(get_sequence(&last, 0), 65_535);
-    assert_eq!(state.seq_from_server, 0);
-
-    let mut first = wrap_app_packet(0, &[0x16, 0x00]);
-    state.recv_packet(&mut first, 0, None);
-    assert_eq!(get_sequence(&first, 0), 0);
+    for sequence in [65_535, 0] {
+        assert_eq!(state.receive(sequence), ServerPacket::Next);
+        let mut packet = wrap_app_packet(1, &[0x16, 0x00]);
+        state.number_for_client(&mut packet);
+        assert_eq!(get_sequence(&packet, 0), sequence);
+    }
     assert_eq!(state.seq_to_client, 1);
     assert_eq!(state.seq_from_server, 1);
 
@@ -42,19 +41,18 @@ fn client_packets_and_server_acks_cross_the_wrap() {
 }
 
 #[test]
-fn a_suppressed_packet_from_before_the_wrap_does_not_move_the_ack_back() {
+fn repeated_and_early_packets_across_the_wrap_change_nothing() {
     let mut state = ProxySessionState::default();
     state.seq_from_server = 3;
-    state.note_suppressed_server_packet(65_535);
+    let repeated = ServerPacket::Repeated(build_ack(2));
+    assert_eq!(state.receive(65_535), repeated);
+    assert_eq!(state.receive(2), repeated);
+    assert_eq!(state.receive(4), ServerPacket::Early);
     assert_eq!(state.seq_from_server, 3);
 
-    state.note_suppressed_server_packet(3);
-    assert_eq!(state.seq_from_server, 4);
-
-    let mut wrapping = ProxySessionState::default();
-    wrapping.seq_from_server = 65_535;
-    wrapping.note_suppressed_server_packet(65_535);
-    assert_eq!(wrapping.seq_from_server, 0);
+    state.seq_from_server = 65_535;
+    assert_eq!(state.receive(1), ServerPacket::Early);
+    assert_eq!(state.seq_from_server, 65_535);
 }
 
 #[test]

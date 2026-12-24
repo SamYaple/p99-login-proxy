@@ -1,7 +1,7 @@
 //! Integration tests ported from Python `test_sso_retry.py`.
 
 use protocol::crypto::{des_encrypt, DesKeyIv};
-use protocol::retry::try_intercept_bad_password_combined;
+use protocol::retry::try_intercept_bad_password;
 use protocol::soe::get_sequence;
 use protocol::{
     build_combined_ack_then_packet, build_login_accepted_combined, build_login_combined,
@@ -49,31 +49,24 @@ fn cs_offset_shifts_packet_subs() {
     assert_eq!(get_sequence(&buf, packet_sub.offset), 3);
 }
 
-#[test]
-fn note_suppressed_advances_seq_from_server_only() {
-    let mut state = ProxySessionState::default();
-    state.seq_to_client = 1;
-    state.seq_from_server = 1;
-    state.note_suppressed_server_packet(1);
-    assert_eq!(state.seq_from_server, 2);
-    assert_eq!(state.seq_to_client, 1);
+/// The login server's answer to a wrong password.
+fn refusal() -> Vec<u8> {
+    let answer =
+        build_login_accepted_combined(27392, LOGIN_RESULT_FAILURE_STATUS, 1, KEY_IV).unwrap();
+    let parts = CombinedPacket::parse(&answer, 0, None).unwrap();
+    parts.sub_bytes(&answer, &parts.subs[1]).to_vec()
 }
 
 #[test]
 fn armed_bad_password_triggers_retry() {
     let mut session = ProxySessionState::default();
-    session.seq_to_client = 1;
-    session.seq_from_server = 1;
     let mut retry = SsoRetryState::default();
     retry.arm(build_login_combined("user", "userpass", KEY_IV).unwrap());
 
-    let bad = build_login_accepted_combined(27392, LOGIN_RESULT_FAILURE_STATUS, 1, KEY_IV).unwrap();
-    let outcome =
-        try_intercept_bad_password_combined(&bad, 0, bad.len(), &mut retry, &mut session, KEY_IV)
-            .expect("should intercept");
+    let outcome = try_intercept_bad_password(&refusal(), &mut retry, &mut session, KEY_IV)
+        .expect("should intercept");
 
     assert!(outcome.suppress_original);
-    assert_eq!(outcome.forward_subs.len(), 1);
     assert_eq!(outcome.server_messages.len(), 2);
     assert_eq!(
         outcome.notice,
@@ -93,10 +86,8 @@ fn bad_password_without_original_login() {
         original_login: None,
     };
 
-    let bad = build_login_accepted_combined(27392, LOGIN_RESULT_FAILURE_STATUS, 1, KEY_IV).unwrap();
-    let outcome =
-        try_intercept_bad_password_combined(&bad, 0, bad.len(), &mut retry, &mut session, KEY_IV)
-            .expect("should report missing original login");
+    let outcome = try_intercept_bad_password(&refusal(), &mut retry, &mut session, KEY_IV)
+        .expect("should report missing original login");
 
     assert!(!outcome.suppress_original);
     assert!(outcome.server_messages.is_empty());

@@ -1,13 +1,13 @@
 //! Bidirectional EQ login UDP proxy engine.
 
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
 
 use protocol::crc::{append_crc, strip_crc};
-use protocol::soe::{parse_session_response, transport_opcode};
+use protocol::session::ServerPacket;
+use protocol::soe::{get_sequence, parse_session_response, transport_opcode};
 use protocol::{
-    try_intercept_bad_password_combined, try_intercept_bad_password_packet, LoginPacket,
-    ProxySessionState, RetryOutcome, SsoRetryNotice, SsoRetryState, TransportOp,
+    try_intercept_bad_password, CombinedPacket, LoginPacket, ProxySessionState, RetryOutcome,
+    SsoRetryNotice, SsoRetryState, TransportOp,
 };
 use proxy_core::decision::{CredentialDecision, CredentialRouter};
 use secrecy::ExposeSecret;
@@ -24,7 +24,8 @@ pub struct LoginProxyEngine {
     retry: SsoRetryState,
     client: Option<SocketAddr>,
     in_session: bool,
-    last_recv: Instant,
+    /// The login server's answer that started the session.
+    session_response: Vec<u8>,
     auth_in_flight: bool,
     sso: Option<SsoClient>,
     crc_bytes: u8,
@@ -48,7 +49,7 @@ impl LoginProxyEngine {
             retry: SsoRetryState::default(),
             client: None,
             in_session: false,
-            last_recv: Instant::now(),
+            session_response: Vec::new(),
             auth_in_flight: false,
             sso,
             crc_bytes: 0,
@@ -106,17 +107,6 @@ impl LoginProxyEngine {
         self.retry.clear();
     }
 
-    fn maybe_reset_session(&mut self, now: Instant) -> bool {
-        let idle =
-            now.duration_since(self.last_recv) > Duration::from_secs(self.config.idle_timeout_secs);
-        if self.in_session && !idle {
-            return false;
-        }
-        let new_connection = !self.in_session;
-        self.session_free();
-        new_connection
-    }
-
     /// Handle a datagram received on the proxy socket.
     pub fn on_datagram(
         &mut self,
@@ -124,10 +114,10 @@ impl LoginProxyEngine {
         from: SocketAddr,
         upstream: SocketAddr,
     ) -> ProxyActions {
-        let now = Instant::now();
         if is_upstream_peer(from, upstream) {
-            let packet = self.strip_wire_crc(data);
-            return self.handle_server_packet(packet, 0, packet.len());
+            let mut actions = ProxyActions::default();
+            self.handle_server_packet(self.strip_wire_crc(data), &mut actions);
+            return actions;
         }
 
         // Python always updates client_addr on every non-upstream datagram.
@@ -138,19 +128,14 @@ impl LoginProxyEngine {
                 info!(%from, "EQ client connected");
             }
         }
-        let connection_started = self.maybe_reset_session(now);
+        let connection_started = !self.in_session;
         let packet = self.strip_wire_crc(data);
-        let mut actions = self.handle_client_packet(packet, from, now);
-        actions.connection_started |= connection_started;
+        let mut actions = self.handle_client_packet(packet, from);
+        actions.connection_started = connection_started;
         actions
     }
 
-    fn handle_client_packet(
-        &mut self,
-        data: &[u8],
-        from: SocketAddr,
-        now: Instant,
-    ) -> ProxyActions {
+    fn handle_client_packet(&mut self, data: &[u8], from: SocketAddr) -> ProxyActions {
         self.client = Some(from);
         let mut actions = ProxyActions::default();
         let mut outbound = data.to_vec();
@@ -173,7 +158,6 @@ impl LoginProxyEngine {
             self.session.adjust_client_packet(&mut outbound, 0);
         }
 
-        self.last_recv = now;
         if actions.sso_pending.is_none() && !outbound.is_empty() {
             actions.send_upstream.push(outbound);
         }
@@ -318,17 +302,21 @@ impl LoginProxyEngine {
         }
     }
 
-    fn handle_server_packet(&mut self, data: &[u8], start: usize, len: usize) -> ProxyActions {
-        let mut actions = ProxyActions::default();
-        let slice = &data[start..start + len];
-        let opcode = transport_opcode(slice);
+    fn handle_server_packet(&mut self, data: &[u8], actions: &mut ProxyActions) {
+        let opcode = transport_opcode(data);
 
         if opcode != TransportOp::Fragment as u16 {
-            debug!(len, opcode = %opcode_name(opcode), "server packet");
+            debug!(len = data.len(), opcode = %opcode_name(opcode), "server packet");
         }
 
         match opcode {
             x if x == TransportOp::SessionResponse as u16 => {
+                actions.send_client.push(data.to_vec());
+                if self.in_session && self.session_response == data {
+                    // EQ asked twice. The numbers of the session go on.
+                    return;
+                }
+                self.session_response = data.to_vec();
                 if let Ok(response) = parse_session_response(data) {
                     self.crc_bytes = response.crc_bytes;
                     self.crc_key = response.encode_key;
@@ -342,70 +330,54 @@ impl LoginProxyEngine {
                 info!("session established with login server");
                 self.in_session = true;
                 self.session_free();
-                actions.send_client.push(data.to_vec());
             }
             x if x == TransportOp::Combined as u16 => {
-                if let Some(outcome) = try_intercept_bad_password_combined(
-                    data,
-                    start,
-                    len,
-                    &mut self.retry,
-                    &mut self.session,
-                    self.config.des_key_iv,
-                ) {
-                    if apply_sso_retry_outcome(outcome, &mut actions) {
-                        return actions;
-                    }
+                // The client may need one part and not another, so each goes on
+                // its own.
+                let parts = CombinedPacket::parse(data, 0, None).map(|combined| combined.subs);
+                for part in parts.unwrap_or_default() {
+                    self.handle_server_packet(&data[part.offset..][..part.length], actions);
                 }
-                let mut buf = data.to_vec();
-                let forward = self.session.recv_combined(&mut buf, start, Some(len));
-                actions.send_client.push(forward);
             }
-            x if x == TransportOp::Packet as u16 => {
-                if let Some(outcome) = try_intercept_bad_password_packet(
-                    data,
-                    start,
-                    len,
-                    &mut self.retry,
-                    &mut self.session,
-                    self.config.des_key_iv,
-                ) {
-                    if apply_sso_retry_outcome(outcome, &mut actions) {
-                        return actions;
-                    }
+            x if x == TransportOp::Packet as u16 || x == TransportOp::Fragment as u16 => {
+                if data.len() < 4 {
+                    return;
                 }
-                let mut buf = data.to_vec();
-                self.session.recv_packet(&mut buf, start, None);
-                actions.send_client.push(slice_forward(buf, start, len));
-            }
-            x if x == TransportOp::Fragment as u16 => {
-                if let Some(filtered) = self.session.recv_fragment(data, start, Some(len)) {
-                    actions.send_client.push(filtered);
+                match self.session.receive(get_sequence(data, 0)) {
+                    ServerPacket::Next if x == TransportOp::Packet as u16 => {
+                        self.pass_on(data, actions);
+                    }
+                    ServerPacket::Next => {
+                        actions.send_client.extend(self.session.recv_fragment(data));
+                    }
+                    ServerPacket::Repeated(ack) => actions.send_upstream.push(ack.to_vec()),
+                    ServerPacket::Early => {}
                 }
             }
             x if x == TransportOp::Ack as u16 => {
-                let mut buf = data.to_vec();
-                self.session.adjust_server_ack(&mut buf, start);
-                actions.send_client.push(slice_forward(buf, start, len));
+                let mut ack = data.to_vec();
+                self.session.adjust_server_ack(&mut ack, 0);
+                actions.send_client.push(ack);
             }
-            _ => {
-                actions
-                    .send_client
-                    .push(slice_forward(data.to_vec(), start, len));
-            }
+            _ => actions.send_client.push(data.to_vec()),
         }
-        actions
     }
-}
 
-/// Forward `buf` to the client, slicing to the sub-range `[start, start + len)`
-/// only when it is not already the whole buffer (avoids a copy for standalone
-/// datagrams that were extracted from a Combined container).
-fn slice_forward(buf: Vec<u8>, start: usize, len: usize) -> Vec<u8> {
-    if start == 0 && len == buf.len() {
-        buf
-    } else {
-        buf[start..start + len].to_vec()
+    /// Sends the server's next message to the client, unless it refuses a
+    /// password that the client's own can replace.
+    fn pass_on(&mut self, data: &[u8], actions: &mut ProxyActions) {
+        let outcome = try_intercept_bad_password(
+            data,
+            &mut self.retry,
+            &mut self.session,
+            self.config.des_key_iv,
+        );
+        if outcome.is_some_and(|outcome| apply_sso_retry_outcome(outcome, actions)) {
+            return;
+        }
+        let mut packet = data.to_vec();
+        self.session.number_for_client(&mut packet);
+        actions.send_client.push(packet);
     }
 }
 
@@ -418,7 +390,6 @@ fn opcode_name(op: u16) -> &'static str {
 /// Apply SSO bad-password intercept. Returns ``true`` when the caller should stop processing.
 fn apply_sso_retry_outcome(outcome: RetryOutcome, actions: &mut ProxyActions) -> bool {
     let RetryOutcome {
-        forward_subs,
         server_messages,
         notice,
         ..
@@ -439,7 +410,6 @@ fn apply_sso_retry_outcome(outcome: RetryOutcome, actions: &mut ProxyActions) ->
         );
     }
 
-    actions.send_client.extend(forward_subs);
     actions.send_upstream.extend(server_messages);
     actions.sso_retry_fired = true;
     true
@@ -472,8 +442,12 @@ pub struct ProxyActions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::login::build_login_accepted_combined;
     use protocol::soe::{
-        build_disconnect, build_keepalive, build_session_request, build_session_response,
+        build_ack, build_disconnect, build_keepalive, build_session_request, build_session_response,
+    };
+    use protocol::{
+        build_combined, build_login_combined, wrap_app_packet, LOGIN_RESULT_FAILURE_STATUS,
     };
 
     #[test]
@@ -580,6 +554,153 @@ mod tests {
             let server_actions = engine.on_datagram(&short, upstream, upstream);
             assert!(server_actions.send_upstream.is_empty());
         }
+    }
+
+    fn new_engine() -> LoginProxyEngine {
+        LoginProxyEngine::new(ProxyRuntimeConfig::default(), ProxyLocalData::default())
+    }
+
+    fn from_server(engine: &mut LoginProxyEngine, datagram: &[u8]) -> ProxyActions {
+        let upstream: SocketAddr = "127.0.0.1:5998".parse().unwrap();
+        engine.on_datagram(datagram, upstream, upstream)
+    }
+
+    /// Two messages and the first three server lists of a captured session.
+    fn server_packets() -> Vec<Vec<u8>> {
+        let capture = include_str!("../../protocol/tests/fixtures/server_list_fragments.hexlist");
+        let byte = |hex| u8::from_str_radix(std::str::from_utf8(hex).unwrap(), 16).unwrap();
+        let fragments = capture.lines().take(3 * 15);
+        let mut packets = vec![
+            wrap_app_packet(0, &[0x16, 0x00]),
+            wrap_app_packet(1, &[0x17, 0x00]),
+        ];
+        packets.extend(fragments.map(|line| line.as_bytes().chunks(2).map(byte).collect()));
+        packets
+    }
+
+    #[test]
+    fn a_disturbed_connection_changes_nothing_for_the_client() {
+        let client_gets = |packets: &[Vec<u8>]| {
+            let mut engine = new_engine();
+            let sent = packets
+                .iter()
+                .map(|packet| from_server(&mut engine, packet));
+            sent.flat_map(|actions| actions.send_client)
+                .collect::<Vec<_>>()
+        };
+        let packets = server_packets();
+        let messages = client_gets(&packets);
+        assert_eq!(messages.len(), 5);
+
+        // The messages and the first list.
+        let start = &packets[..17];
+        for at in 0..start.len() {
+            let mut lost = start.to_vec();
+            lost.remove(at);
+            let mut late = start.to_vec();
+            late[at..].rotate_left(1);
+            let repeated = [start, &start[at..]].concat();
+            for start in [lost, late, repeated] {
+                // The server sends what it has no ACK for again.
+                assert_eq!(client_gets(&[start, packets.clone()].concat()), messages);
+            }
+        }
+    }
+
+    #[test]
+    fn the_proxy_acknowledges_what_the_server_repeats() {
+        let mut engine = new_engine();
+        let packets = server_packets();
+        let (last, before) = packets.split_last().unwrap();
+        for packet in before {
+            assert!(from_server(&mut engine, packet).send_upstream.is_empty());
+        }
+        for packet in before {
+            let actions = from_server(&mut engine, packet);
+            assert_eq!(actions.send_upstream, [build_ack(45)]);
+            assert!(actions.send_client.is_empty());
+        }
+        assert_eq!(from_server(&mut engine, last).send_client.len(), 1);
+    }
+
+    #[test]
+    fn a_packet_behind_a_missing_one_is_left_to_the_server() {
+        let mut engine = new_engine();
+        let actions = from_server(&mut engine, &wrap_app_packet(1, &[0x17, 0x00]));
+        assert!(actions.send_client.is_empty());
+        assert!(actions.send_upstream.is_empty());
+    }
+
+    #[test]
+    fn the_parts_of_a_combined_packet_go_on_one_by_one() {
+        let mut engine = new_engine();
+        let packets = server_packets();
+        for packet in &packets[..16] {
+            from_server(&mut engine, packet);
+        }
+        // An ACK, a repeat, the end of the first list and one more message.
+        let ack = build_ack(3);
+        let message = wrap_app_packet(17, &[0x21, 0x00]);
+        let combined = build_combined(&[&ack, &packets[1], &packets[16], &message]).unwrap();
+        let actions = from_server(&mut engine, &combined);
+        assert_eq!(actions.send_client.len(), 3);
+        assert_eq!(actions.send_client[0], ack);
+        assert_eq!(actions.send_client[1][..6], [0, 9, 0, 2, 0x18, 0]);
+        assert_eq!(actions.send_client[2], wrap_app_packet(3, &[0x21, 0x00]));
+        assert_eq!(actions.send_upstream, [build_ack(15)]);
+    }
+
+    #[test]
+    fn a_repeated_refusal_does_not_disturb_the_retry() {
+        let key = ProxyRuntimeConfig::default().des_key_iv;
+        let mut engine = new_engine();
+        from_server(&mut engine, &wrap_app_packet(0, &[0x16, 0x00]));
+        let login = build_login_combined("user", "userpass", key).unwrap();
+        engine.retry.arm(login);
+
+        // An ACK and the refusal of the SSO password.
+        let refusal =
+            build_login_accepted_combined(27392, LOGIN_RESULT_FAILURE_STATUS, 1, key).unwrap();
+        let actions = from_server(&mut engine, &refusal);
+        assert_eq!(actions.send_client.len(), 1);
+        assert_eq!(transport_opcode(&actions.send_client[0]), 0x15);
+        assert_eq!(actions.send_upstream.len(), 2);
+        assert!(actions.sso_retry_fired);
+
+        let actions = from_server(&mut engine, &refusal);
+        assert_eq!(actions.send_client.len(), 1);
+        assert_eq!(actions.send_upstream, [build_ack(1)]);
+
+        let answer = wrap_app_packet(2, &[0x17, 0x00]);
+        let actions = from_server(&mut engine, &answer);
+        assert_eq!(actions.send_client, [wrap_app_packet(1, &[0x17, 0x00])]);
+    }
+
+    #[test]
+    fn only_a_new_session_starts_new_numbers() {
+        let mut engine = new_engine();
+        let mut response = build_session_response();
+        from_server(&mut engine, &response);
+        let packets = server_packets();
+        from_server(&mut engine, &packets[0]);
+
+        // EQ asked for this session twice.
+        assert_eq!(
+            from_server(&mut engine, &response).send_client,
+            [response.clone()]
+        );
+        assert_eq!(
+            from_server(&mut engine, &packets[1]).send_client,
+            [packets[1].clone()]
+        );
+
+        // The server's key for the next one.
+        response[9] ^= 1;
+        from_server(&mut engine, &response);
+        assert_eq!(
+            from_server(&mut engine, &packets[0]).send_client,
+            [packets[0].clone()]
+        );
     }
 
     #[test]
