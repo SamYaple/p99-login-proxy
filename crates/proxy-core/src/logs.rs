@@ -262,7 +262,9 @@ impl LogPatterns {
     }
 
     pub fn classify(&self, line: &str) -> LogEvent {
-        if let Some(caps) = self.zone_enter.captures(line) {
+        let entered = self.zone_enter.captures(line);
+        // "an Arena (PvP) area" and the like are places within the zone.
+        if let Some(caps) = entered.filter(|caps| !caps["zone"].starts_with("an ")) {
             return LogEvent {
                 kind: LogEventKind::ZoneEnter,
                 character: None,
@@ -489,6 +491,21 @@ mod tests {
             Path::new("eqlog_Hero_P1999Green.txt"),
             &[] as &[String]
         ));
+    }
+
+    #[test]
+    fn an_area_within_a_zone_is_not_a_new_zone() {
+        let patterns = LogPatterns::default();
+        let enter = |place| patterns.classify(&format!("{TS}You have entered {place}."));
+        let zone = enter("The Arena");
+        assert_eq!(zone.kind, LogEventKind::ZoneEnter);
+        assert_eq!(zone.zone.as_deref(), Some("The Arena"));
+        for area in [
+            "an Arena (PvP) area",
+            "an area where levitation effects do not function",
+        ] {
+            assert_eq!(enter(area).kind, LogEventKind::Unknown, "{area}");
+        }
     }
 
     #[test]
