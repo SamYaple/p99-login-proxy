@@ -103,17 +103,19 @@ impl AppSupervisor {
 
         let config_path = config_file_path();
 
-        let mut file = match load_config() {
-            Ok(f) => f,
+        let file = match load_config() {
+            Ok(mut file) => {
+                if let Some(ref path) = config_path {
+                    let _ = discover_and_persist_eq_directory(&mut file, path);
+                }
+                file
+            }
             Err(e) => {
+                // Not saved, so that the user's own settings stay in the file.
                 warn!("failed to load config ({e}); secrets/bootstrap may be incomplete");
                 ConfigFileV1::default()
             }
         };
-
-        if let Some(ref path) = config_path {
-            let _ = discover_and_persist_eq_directory(&mut file, path);
-        }
 
         let persistent = PersistentSecretStore::new(config_path.clone());
         persistent.bootstrap_from_config(&file.api_tokens);

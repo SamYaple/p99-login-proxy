@@ -10,6 +10,7 @@ use tracing::{debug, warn};
 
 use crate::accounts::LocalAccountStore;
 use crate::characters::LocalCharacterStore;
+use crate::config::read_text;
 use crate::model::LocalCharacter;
 
 #[derive(Debug, thiserror::Error)]
@@ -164,17 +165,8 @@ fn is_python_format(headers: &[String]) -> bool {
         && headers.iter().any(|h| h == "item_seb")
 }
 
-fn is_legacy_format(headers: &[String]) -> bool {
-    headers
-        .first()
-        .is_some_and(|h| h.eq_ignore_ascii_case("name"))
-        && headers
-            .get(1)
-            .is_some_and(|h| h.eq_ignore_ascii_case("account_alias"))
-}
-
 fn load_python_format(
-    reader: &mut csv::Reader<std::fs::File>,
+    reader: &mut csv::Reader<&[u8]>,
     headers: &[String],
 ) -> Result<LocalCharacterStore, csv::Error> {
     let mut store = LocalCharacterStore::default();
@@ -230,9 +222,12 @@ fn load_python_format(
     Ok(store)
 }
 
-fn load_legacy_format(path: &Path) -> Result<LocalCharacterStore, LocalDataError> {
+fn load_legacy_format(text: &str) -> Result<LocalCharacterStore, csv::Error> {
     let mut store = LocalCharacterStore::default();
-    let mut reader = ReaderBuilder::new().has_headers(false).from_path(path)?;
+    let mut reader = ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text.as_bytes());
     for (row_num, row) in reader.records().enumerate() {
         let row = row?;
         if row_num == 0 && row.get(0).is_some_and(|c| c.eq_ignore_ascii_case("name")) {
@@ -272,7 +267,10 @@ pub fn load_local_characters(path: &Path) -> Result<LocalCharacterStore, LocalDa
         return Ok(LocalCharacterStore::default());
     }
 
-    let mut rdr = ReaderBuilder::new().flexible(true).from_path(path)?;
+    let text = read_text(path)?;
+    let mut rdr = ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(text.as_bytes());
     let headers: Vec<String> = rdr
         .headers()?
         .iter()
@@ -287,12 +285,8 @@ pub fn load_local_characters(path: &Path) -> Result<LocalCharacterStore, LocalDa
         return Ok(load_python_format(&mut rdr, &headers)?);
     }
 
-    if is_legacy_format(&headers) {
-        return load_legacy_format(path);
-    }
-
-    // Headerless legacy rows or unknown header — try legacy positional parser.
-    load_legacy_format(path)
+    // Legacy rows, with or without their header.
+    Ok(load_legacy_format(&text)?)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -342,7 +336,11 @@ pub fn load_local_accounts(path: &Path) -> Result<LocalAccountStore, LocalDataEr
         warn!(path = %path.display(), "No local accounts file found");
         return Ok(store);
     }
-    let mut reader = ReaderBuilder::new().has_headers(false).from_path(path)?;
+    let text = read_text(path)?;
+    let mut reader = ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text.as_bytes());
     for (row_num, row) in reader.records().enumerate() {
         let row = row?;
         if row_num == 0 && row.get(0).is_some_and(|c| c.eq_ignore_ascii_case("name")) {
@@ -351,7 +349,9 @@ pub fn load_local_accounts(path: &Path) -> Result<LocalAccountStore, LocalDataEr
         let Some(name) = row.get(0).map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let password = row.get(1).unwrap_or("").to_string();
+        let Some(password) = row.get(1).map(str::to_string) else {
+            continue;
+        };
         store.insert(
             name.to_string(),
             name.to_string(),
