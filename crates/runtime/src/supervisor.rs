@@ -267,8 +267,14 @@ impl AppSupervisor {
     }
 
     pub fn set_eq_directory(&mut self, path: Option<PathBuf>) {
+        if path != self.eq_directory {
+            self.restore_eqhost_if_using_proxy();
+        }
         self.eq_directory = path;
         self.rustle_checked = false;
+        if self.udp.is_some() {
+            self.ensure_eqhost_proxy_enabled();
+        }
     }
 
     pub fn reload_local_data(&mut self) -> Result<(), String> {
@@ -932,14 +938,14 @@ impl AppSupervisor {
         let file = self.persist_config(|file| {
             file.listen_port = listen_port;
         })?;
-        self.apply_runtime_config(&file)?;
-
-        let should_run = file.proxy_enabled;
+        ValidatedConfig::from_file(&file).map_err(|e| e.to_string())?;
+        // Stopping restores eqhost.txt, but only while the old port is still set.
         if self.udp.is_some() {
             self.stop_proxy().await;
         }
+        self.apply_runtime_config(&file)?;
 
-        if should_run {
+        if file.proxy_enabled {
             if self.eq_directory.is_none() {
                 return Err(
                     "EverQuest directory not configured. Set it on the Advanced tab.".into(),
