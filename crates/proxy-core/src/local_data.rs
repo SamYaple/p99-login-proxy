@@ -164,15 +164,6 @@ fn is_python_format(headers: &[String]) -> bool {
         && headers.iter().any(|h| h == "item_seb")
 }
 
-fn is_legacy_format(headers: &[String]) -> bool {
-    headers
-        .first()
-        .is_some_and(|h| h.eq_ignore_ascii_case("name"))
-        && headers
-            .get(1)
-            .is_some_and(|h| h.eq_ignore_ascii_case("account_alias"))
-}
-
 fn load_python_format(
     reader: &mut csv::Reader<std::fs::File>,
     headers: &[String],
@@ -287,11 +278,8 @@ pub fn load_local_characters(path: &Path) -> Result<LocalCharacterStore, LocalDa
         return Ok(load_python_format(&mut rdr, &headers)?);
     }
 
-    if is_legacy_format(&headers) {
-        return load_legacy_format(path);
-    }
-
-    // Headerless legacy rows or unknown header — try legacy positional parser.
+    // Legacy rows with or without a header, or an unknown header — try the
+    // legacy positional parser.
     load_legacy_format(path)
 }
 

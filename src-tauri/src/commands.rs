@@ -4,7 +4,7 @@ use proxy_core::{
     save_local_accounts, save_local_characters, try_load_local_data, ConfigFileV1, EqHostWriter,
     ProxyMode,
 };
-use runtime::{LogLine, RuntimeStateView};
+use runtime::{LogLine, RuntimeSnapshot};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -593,27 +593,7 @@ pub async fn open_eq_folder(app: AppHandle, state: State<'_, AppState>) -> Resul
 
 #[tauri::command]
 pub async fn launch_everquest(state: State<'_, AppState>) -> Result<(), String> {
-    launch_everquest_from_state(state).await
-}
-
-pub async fn launch_everquest_from_state(state: State<'_, AppState>) -> Result<(), String> {
     let (dir, launch_admin) = {
-        let sup = state.supervisor.lock().await;
-        let dir = sup
-            .eq_directory()
-            .cloned()
-            .ok_or("EverQuest directory not configured")?;
-        let launch_admin = proxy_core::load_config()
-            .map(|f| f.launch_admin)
-            .unwrap_or(true);
-        (dir, launch_admin)
-    };
-    launch_everquest_at(&dir, launch_admin)
-}
-
-pub async fn launch_everquest_from_app(app: AppHandle) -> Result<(), String> {
-    let (dir, launch_admin) = {
-        let state = app.state::<AppState>();
         let sup = state.supervisor.lock().await;
         let dir = sup
             .eq_directory()
@@ -824,20 +804,15 @@ pub async fn clear_sso_token(state: State<'_, AppState>) -> Result<SsoStatusView
 }
 
 #[tauri::command]
-pub fn get_runtime_state(state: State<'_, AppState>) -> RuntimeStateView {
-    let snap = state.runtime_state();
-    RuntimeStateView {
-        bootstrap: snap.bootstrap,
-        proxy: snap.proxy,
-        stats: snap.stats,
-    }
+pub fn get_runtime_state(state: State<'_, AppState>) -> RuntimeSnapshot {
+    state.runtime_state()
 }
 
 #[tauri::command]
 pub async fn set_proxy_mode_selection(
     mode: String,
     state: State<'_, AppState>,
-) -> Result<RuntimeStateView, String> {
+) -> Result<RuntimeSnapshot, String> {
     let parsed = match mode.as_str() {
         "enabled_sso" => ProxyMode::EnabledSso,
         "enabled_proxy_only" => ProxyMode::EnabledProxyOnly,
@@ -846,27 +821,17 @@ pub async fn set_proxy_mode_selection(
     };
     let mut sup = state.supervisor.lock().await;
     sup.set_proxy_mode_selection(parsed).await?;
-    let snap = sup.runtime_state();
-    Ok(RuntimeStateView {
-        bootstrap: snap.bootstrap,
-        proxy: snap.proxy,
-        stats: snap.stats,
-    })
+    Ok(sup.runtime_state())
 }
 
 #[tauri::command]
 pub async fn update_listen_port(
     listen_port: u16,
     state: State<'_, AppState>,
-) -> Result<RuntimeStateView, String> {
+) -> Result<RuntimeSnapshot, String> {
     let mut sup = state.supervisor.lock().await;
     sup.update_listen_port(listen_port).await?;
-    let snap = sup.runtime_state();
-    Ok(RuntimeStateView {
-        bootstrap: snap.bootstrap,
-        proxy: snap.proxy,
-        stats: snap.stats,
-    })
+    Ok(sup.runtime_state())
 }
 
 #[tauri::command]

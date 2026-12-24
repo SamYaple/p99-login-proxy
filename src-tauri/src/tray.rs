@@ -8,7 +8,7 @@ use tauri::{
     AppHandle, Manager,
 };
 
-use crate::commands::{hide_window, launch_everquest_from_app, show_window};
+use crate::commands::{hide_window, launch_everquest, show_window};
 use crate::icons::{disable_ui_updates, initial_tray_icon, ui_updates_enabled, TRAY_ID};
 use crate::notifications::notify_minimized_to_tray;
 use crate::state::AppState;
@@ -127,7 +127,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<bool> {
             "launch_eq" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(e) = launch_everquest_from_app(app).await {
+                    if let Err(e) = launch_everquest(app.state()).await {
                         tracing::warn!(error = %e, "Launch EverQuest from tray failed");
                     }
                 });
