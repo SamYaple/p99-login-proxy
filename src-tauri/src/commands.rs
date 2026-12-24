@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use proxy_core::accounts::LocalAccountStore;
 use proxy_core::{
     config_file_path, list_sso_backend_options, load_config_file, save_config_file,
@@ -471,22 +473,33 @@ pub async fn set_eq_directory(
         Some(path.trim().to_string())
     };
     save_config_file(&config_path, &file).map_err(|e| e.to_string())?;
+    let eq_directory = file.eq_directory.map(PathBuf::from);
+    let without_log = eq_directory
+        .clone()
+        .filter(|dir| !proxy_core::ensure_eqclient_log_enabled(dir));
     {
         let mut sup = state.supervisor.lock().await;
-        let eq_directory = file.eq_directory.as_ref().map(std::path::PathBuf::from);
-        if let Some(ref dir) = eq_directory {
-            if !proxy_core::ensure_eqclient_log_enabled(dir) {
-                return Err(format!(
-                    "Could not enable Log=TRUE in {}. Check file permissions.",
-                    dir.join("eqclient.ini").display()
-                ));
-            }
-        }
         sup.set_eq_directory(eq_directory);
         sup.reconnect_sso().await;
         sup.touch_snapshot();
     }
+    // The proxy works without the log, so this doesn't keep the folder out.
+    if let Some(dir) = without_log {
+        return Err(format!(
+            "Could not enable Log=TRUE in {}. Check file permissions.",
+            dir.join("eqclient.ini").display()
+        ));
+    }
     get_eq_settings(state).await
+}
+
+/// The EverQuest folder, from the program the player picked in it.
+fn eq_directory_of(program: &Path) -> Result<String, String> {
+    let name = program.file_name().unwrap_or_default();
+    match program.parent() {
+        Some(dir) if name.eq_ignore_ascii_case("eqgame.exe") => Ok(dir.display().to_string()),
+        _ => Err("Please select eqgame.exe. Other programs are not accepted.".into()),
+    }
 }
 
 #[tauri::command]
@@ -502,17 +515,29 @@ pub async fn browse_eq_executable(app: AppHandle) -> Result<Option<String>, Stri
         .set_parent(&window)
         .add_filter("EverQuest", &["exe"])
         .blocking_pick_file();
-    Ok(picked.map(|p| {
-        let s = p.to_string();
-        if s.to_ascii_lowercase().ends_with("eqgame.exe") {
-            std::path::Path::new(&s)
-                .parent()
-                .map(|d| d.display().to_string())
-                .unwrap_or(s)
-        } else {
-            s
+    picked
+        .map(|program| eq_directory_of(Path::new(&program.to_string())))
+        .transpose()
+}
+
+#[cfg(test)]
+mod eq_directory_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_client_leads_to_its_folder() {
+        let folder = |program| eq_directory_of(Path::new(program));
+        assert_eq!(
+            folder("/games/EverQuest/EQGame.exe").unwrap(),
+            "/games/EverQuest"
+        );
+        for other in [
+            "/games/EverQuest/LaunchPad.exe",
+            "/games/EverQuest/not-eqgame.exe",
+        ] {
+            assert!(folder(other).unwrap_err().contains("eqgame.exe"));
         }
-    }))
+    }
 }
 
 #[tauri::command]
