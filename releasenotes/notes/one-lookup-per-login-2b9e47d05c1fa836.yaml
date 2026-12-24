@@ -1,0 +1,2 @@
+fixes:
+  - "A slow SSO server no longer delays a login several times over, and a login no longer fails because its first network packet was lost."

@@ -32,6 +32,7 @@ The native app matches the Python PySide6 reference for user-visible behavior:
 | SSO Accounts | Aliases/Tags sub-tabs only sort in Python by implicit order | Accounts, Aliases, Tags, and Characters columns are sortable |
 | Log scrollback | 5000 lines/level in UI buffer | Same 5000-line fetch from backend log store |
 | Repeated login server packets | EQ gets each copy under a new number; a late fragment starts a list that never ends | Each packet is taken once and in order. The proxy acknowledges the repeats, and one behind a missing one waits for the server to send it again |
+| Logins that EQ sends again | Dropped while the SSO server is asked, then taken as new ones | What the proxy sent for the first one is sent again |
 | Session numbering restarts | With every answer to a session request, and after 60 seconds without a packet from EQ | With a new session only |
 
 ## Intentional deviations

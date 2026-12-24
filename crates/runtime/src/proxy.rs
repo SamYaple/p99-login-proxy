@@ -3,11 +3,12 @@
 use std::net::SocketAddr;
 
 use protocol::crc::{append_crc, strip_crc};
+use protocol::login::app_opcode;
 use protocol::session::ServerPacket;
 use protocol::soe::{get_sequence, parse_session_response, transport_opcode};
 use protocol::{
-    try_intercept_bad_password, CombinedPacket, LoginPacket, ProxySessionState, RetryOutcome,
-    SsoRetryNotice, SsoRetryState, TransportOp,
+    try_intercept_bad_password, AppOp, CombinedPacket, LoginPacket, ProxySessionState,
+    RetryOutcome, SsoRetryNotice, SsoRetryState, TransportOp,
 };
 use proxy_core::decision::{CredentialDecision, CredentialRouter};
 use secrecy::ExposeSecret;
@@ -26,7 +27,9 @@ pub struct LoginProxyEngine {
     in_session: bool,
     /// The login server's answer that started the session.
     session_response: Vec<u8>,
-    auth_in_flight: bool,
+    /// EQ's number for its login, and what the proxy sent for it. That is
+    /// empty while the SSO server is asked.
+    login: Option<(u16, Vec<u8>)>,
     sso: Option<SsoClient>,
     crc_bytes: u8,
     crc_key: u32,
@@ -50,7 +53,7 @@ impl LoginProxyEngine {
             client: None,
             in_session: false,
             session_response: Vec::new(),
-            auth_in_flight: false,
+            login: None,
             sso,
             crc_bytes: 0,
             crc_key: 0,
@@ -67,7 +70,6 @@ impl LoginProxyEngine {
 
     pub fn set_sso_client(&mut self, sso: Option<SsoClient>) {
         self.sso = sso;
-        self.auth_in_flight = false;
     }
 
     fn packet_uses_crc(data: &[u8]) -> bool {
@@ -105,6 +107,7 @@ impl LoginProxyEngine {
     fn session_free(&mut self) {
         self.session.reset();
         self.retry.clear();
+        self.login = None;
     }
 
     /// Handle a datagram received on the proxy socket.
@@ -142,10 +145,16 @@ impl LoginProxyEngine {
         let opcode = transport_opcode(&outbound);
         debug!(%from, len = data.len(), opcode = %opcode_name(opcode), "client packet");
 
-        if opcode == TransportOp::Combined as u16 {
+        let number = login_number(data);
+        let known = self.login.as_ref();
+        if let Some((_, sent)) = known.filter(|(known, _)| Some(*known) == number) {
+            info!("EQ sent its login again");
+            outbound.clone_from(sent);
+        } else if opcode == TransportOp::Combined as u16 {
             self.session.adjust_combined(&mut outbound);
             if let Some(login) = LoginPacket::parse(&outbound, self.config.des_key_iv) {
                 outbound = self.rewrite_client_login(outbound, &login, &mut actions);
+                self.login = number.map(|number| (number, outbound.clone()));
             }
         } else if opcode == TransportOp::SessionDisconnect as u16 {
             self.in_session = false;
@@ -173,18 +182,13 @@ impl LoginProxyEngine {
         error: Option<String>,
         actions: &mut ProxyActions,
     ) {
-        self.auth_in_flight = false;
         let username = pending.username.clone();
         let mut outbound = pending.packet;
 
         if let Some(detail) = error {
             warn!(username = %username, %detail, "SSO login rejected");
             actions.login_method = Some("sso_rejected".into());
-            actions.send_upstream.push(outbound);
-            return;
-        }
-
-        if let (Some(real_user), Some(enc)) = (real_user, encrypted) {
+        } else if let (Some(real_user), Some(enc)) = (real_user, encrypted) {
             info!(username = %username, rewrite_as = %real_user, "SSO auth rewrite");
             match pending.login.splice_encrypted_credentials(&enc) {
                 Ok(buf) => {
@@ -201,6 +205,9 @@ impl LoginProxyEngine {
             }
         }
 
+        if let Some((_, sent)) = &mut self.login {
+            sent.clone_from(&outbound);
+        }
         actions.sso_username = Some(username);
         actions.send_upstream.push(outbound);
     }
@@ -282,12 +289,6 @@ impl LoginProxyEngine {
                 }
             }
             CredentialDecision::SsoAuth { username } => {
-                if self.auth_in_flight {
-                    info!(username = %username, "SSO auth already in flight; dropping login packet");
-                    actions.login_method = Some("sso_busy".into());
-                    return Vec::new();
-                }
-                self.auth_in_flight = true;
                 actions.login_method = Some("sso_pending".into());
                 actions.sso_username = Some(username.clone());
                 let original_packet = packet.clone();
@@ -381,6 +382,19 @@ impl LoginProxyEngine {
     }
 }
 
+/// EQ's number for the login in a datagram, alone or in a Combined packet.
+fn login_number(data: &[u8]) -> Option<u16> {
+    let opcode = transport_opcode(data);
+    if opcode == TransportOp::Combined as u16 {
+        let parts = CombinedPacket::parse(data, 0, None).ok()?;
+        let numbers = |part| login_number(parts.sub_bytes(data, part));
+        return parts.subs.iter().find_map(numbers);
+    }
+    let app = data.get(4..)?;
+    (opcode == TransportOp::Packet as u16 && app_opcode(app) == AppOp::Login as u16)
+        .then(|| get_sequence(data, 0))
+}
+
 fn opcode_name(op: u16) -> &'static str {
     TransportOp::from_u16(op)
         .map(|t| t.name())
@@ -447,7 +461,8 @@ mod tests {
         build_ack, build_disconnect, build_keepalive, build_session_request, build_session_response,
     };
     use protocol::{
-        build_combined, build_login_combined, wrap_app_packet, LOGIN_RESULT_FAILURE_STATUS,
+        build_combined, build_login_combined, encrypt_login_credentials, wrap_app_packet,
+        LOGIN_RESULT_FAILURE_STATUS,
     };
 
     #[test]
@@ -701,6 +716,90 @@ mod tests {
             from_server(&mut engine, &packets[0]).send_client,
             [packets[0].clone()]
         );
+    }
+
+    /// EQ's login under the alias of a local or an SSO account, and the two
+    /// ways to send it again: with an ACK or alone.
+    fn login_and_repeats() -> (Vec<u8>, [Vec<u8>; 2]) {
+        let key = ProxyRuntimeConfig::default().des_key_iv;
+        let login = build_login_combined("alias", "typed", key).unwrap();
+        let parts = CombinedPacket::parse(&login, 0, None).unwrap();
+        let alone = parts.sub_bytes(&login, &parts.subs[1]).to_vec();
+        (login.clone(), [login, alone])
+    }
+
+    #[test]
+    fn a_repeated_login_is_sent_as_the_first_time() {
+        let upstream: SocketAddr = "127.0.0.1:5998".parse().unwrap();
+        let client: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let config = ProxyRuntimeConfig::default();
+        let key = config.des_key_iv;
+        let local = ProxyLocalData::with_account("alias", "account", "secret");
+        let mut engine = LoginProxyEngine::new(config, local);
+        let (login, repeats) = login_and_repeats();
+        let first = engine.on_datagram(&login, client, upstream);
+        assert!(first.login_proxied.is_some());
+        let sent = LoginPacket::parse(&first.send_upstream[0], key).unwrap();
+        assert_eq!((sent.username(), sent.password()), ("account", "secret"));
+
+        for repeat in repeats {
+            let actions = engine.on_datagram(&repeat, client, upstream);
+            assert_eq!(actions.send_upstream, first.send_upstream);
+            assert!(actions.login_proxied.is_none(), "counted twice");
+        }
+    }
+
+    #[test]
+    fn a_repeated_login_does_not_ask_the_sso_server_again() {
+        let upstream: SocketAddr = "127.0.0.1:5998".parse().unwrap();
+        let client: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let key = ProxyRuntimeConfig::default().des_key_iv;
+        let (login, repeats) = login_and_repeats();
+        let pending = SsoAuthPending {
+            username: "alias".into(),
+            packet: login.clone(),
+            original_packet: login.clone(),
+            login: LoginPacket::parse(&login, key).unwrap(),
+        };
+        let encrypted = encrypt_login_credentials("account", "secret", key);
+        for (account, error) in [
+            (Some("account".to_string()), None),
+            (None, Some("no".into())),
+        ] {
+            let mut engine = new_engine();
+            engine.login = Some((1, Vec::new()));
+            for repeat in &repeats {
+                let actions = engine.on_datagram(repeat, client, upstream);
+                assert!(actions.send_upstream.is_empty(), "sent before the answer");
+            }
+            let mut answer = ProxyActions::default();
+            let encrypted = account.is_some().then(|| encrypted.clone());
+            engine.complete_sso_auth(pending.clone(), account, encrypted, error, &mut answer);
+            for repeat in &repeats {
+                let actions = engine.on_datagram(repeat, client, upstream);
+                assert_eq!(actions.send_upstream, answer.send_upstream);
+                assert!(actions.sso_pending.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_login_or_session_is_not_a_repeat() {
+        let upstream: SocketAddr = "127.0.0.1:5998".parse().unwrap();
+        let client: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let local = ProxyLocalData::with_account("alias", "account", "secret");
+        let mut engine = LoginProxyEngine::new(ProxyRuntimeConfig::default(), local);
+        let (login, _) = login_and_repeats();
+        engine.on_datagram(&login, client, upstream);
+
+        let mut next = login.clone();
+        next[11] += 1;
+        let actions = engine.on_datagram(&next, client, upstream);
+        assert!(actions.login_proxied.is_some());
+
+        engine.on_datagram(&build_disconnect(), client, upstream);
+        let actions = engine.on_datagram(&next, client, upstream);
+        assert!(actions.login_proxied.is_some());
     }
 
     #[test]
