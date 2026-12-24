@@ -141,3 +141,27 @@ async fn only_the_login_server_is_heard() {
 
     handle.stop().await;
 }
+
+#[tokio::test]
+async fn proxy_starts_and_stops_while_the_login_server_is_unreachable() {
+    let mut config = ProxyRuntimeConfig::loopback_test(5998, 0);
+    config.upstream_host = "login.invalid".into();
+    config.listen_port = 0;
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+    let handle = runtime::udp::UdpProxyHandle::start(
+        config,
+        ProxyLocalData::default(),
+        cancel.child_token(),
+        event_tx,
+        None,
+    )
+    .await
+    .expect("start proxy");
+
+    assert_ne!(handle.listen_addr.port(), 0);
+    timeout(Duration::from_secs(2), handle.stop())
+        .await
+        .expect("stopping must not wait for the login server");
+}
