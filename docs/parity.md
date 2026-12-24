@@ -42,6 +42,7 @@ The native app matches the Python PySide6 reference for user-visible behavior:
 | Restore Backup | Restores eqhost.txt from `.bak` only | Also sets proxy mode to **Disabled** so a running proxy cannot point EQ at the proxy while eqhost is direct-connect |
 | `github_auth.json` location | Process working directory | Config directory next to `proxyconfig.ini` |
 | SSO account cache on disconnect | Cleared on every WebSocket disconnect | Cleared only on terminal server rejection (4000–4099 / auth failure); ordinary disconnect keeps stale cache for UI until reconnect |
+| SSO connection that dies silently | Kept until sending fails | After 45 seconds of silence the backend gets a WebSocket ping frame; without an answer within 15 seconds the proxy connects again |
 | Bad-password classifier DES key | LoginAccepted classifier uses the default zero key; login rewrite uses configured key | Same behavior for wire compatibility |
 
 ## Wire compatibility
