@@ -41,6 +41,7 @@ The native app matches the Python PySide6 reference for user-visible behavior:
 | `listen_port` default | `5998` | `6998`; eqhost.txt is rewritten to match on enable, so a fresh install stays self-consistent |
 | Restore Backup | Restores eqhost.txt from `.bak` only | Also sets proxy mode to **Disabled** so a running proxy cannot point EQ at the proxy while eqhost is direct-connect |
 | `github_auth.json` location | Process working directory | Config directory next to `proxyconfig.ini` |
+| Alias that is another local account's name | Accepted; a login with that name could use the wrong account | Refused with a message; in a file that already has one, skipped with a warning |
 | SSO account cache on disconnect | Cleared on every WebSocket disconnect | Cleared only on terminal server rejection (4000–4099 / auth failure); ordinary disconnect keeps stale cache for UI until reconnect |
 | Bad-password classifier DES key | LoginAccepted classifier uses the default zero key; login rewrite uses configured key | Same behavior for wire compatibility |
 
