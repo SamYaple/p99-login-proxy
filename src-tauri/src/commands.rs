@@ -106,20 +106,18 @@ fn replacement_account_store(
         if password.is_empty() {
             return Err(format!("password required for new account '{name}'"));
         }
-        replacement.insert(
-            name.to_string(),
-            name.to_string(),
-            SecretString::from(password.clone()),
-        );
-        for alias in row.aliases {
-            let alias = alias.trim();
-            if !alias.is_empty() {
-                replacement.insert(
-                    alias.to_string(),
-                    name.to_string(),
-                    SecretString::from(password.clone()),
-                );
+        let aliases = row.aliases.iter().map(|alias| alias.trim());
+        for key in std::iter::once(name).chain(aliases.filter(|alias| !alias.is_empty())) {
+            if let Some((owner, _)) = replacement.resolve(key) {
+                if owner != name {
+                    return Err(format!("'{key}' is already used by account '{owner}'"));
+                }
             }
+            replacement.insert(
+                key.to_string(),
+                name.to_string(),
+                SecretString::from(password.clone()),
+            );
         }
     }
     Ok(replacement)
@@ -374,6 +372,31 @@ mod local_account_tests {
         assert!(saved.resolve("newalias").is_some());
         assert!(saved.resolve("oldalias").is_none());
         assert!(saved.resolve("deleted").is_none());
+    }
+
+    #[test]
+    fn a_name_or_alias_belongs_to_one_account() {
+        for (first, second) in [
+            (
+                row("main", "secret1", &[]),
+                row("alt", "secret2", &["Main"]),
+            ),
+            (
+                row("alt", "secret2", &["Main"]),
+                row("main", "secret1", &[]),
+            ),
+            (
+                row("main", "secret1", &["bank"]),
+                row("alt", "secret2", &["bank"]),
+            ),
+            (row("main", "secret1", &[]), row("Main", "secret2", &[])),
+        ] {
+            let error = replacement_account_store(vec![first, second], &Default::default());
+            assert!(error.unwrap_err().contains("is already used by account"));
+        }
+
+        let own_name = row("Main", "secret1", &["main", "bank", "Bank"]);
+        assert!(replacement_account_store(vec![own_name], &Default::default()).is_ok());
     }
 
     #[test]

@@ -342,6 +342,7 @@ pub fn load_local_accounts(path: &Path) -> Result<LocalAccountStore, LocalDataEr
         warn!(path = %path.display(), "No local accounts file found");
         return Ok(store);
     }
+    let mut aliases = Vec::new();
     let mut reader = ReaderBuilder::new().has_headers(false).from_path(path)?;
     for (row_num, row) in reader.records().enumerate() {
         let row = row?;
@@ -357,16 +358,26 @@ pub fn load_local_accounts(path: &Path) -> Result<LocalAccountStore, LocalDataEr
             name.to_string(),
             SecretString::from(password),
         );
-        if let Some(aliases) = row.get(2) {
-            for alias in aliases.split('|').map(str::trim).filter(|s| !s.is_empty()) {
-                store.insert(
-                    alias.to_string(),
-                    name.to_string(),
-                    SecretString::from(row.get(1).unwrap_or("").to_string()),
-                );
+        if let Some(listed) = row.get(2) {
+            for alias in listed.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                aliases.push((alias.to_string(), name.to_string()));
             }
         }
         debug!(account = %name, "loaded local account");
+    }
+    // An alias can't take the place of another account's name.
+    let names = store.clone();
+    for (alias, name) in aliases {
+        let Some((name, password)) = names.resolve(&name) else {
+            continue;
+        };
+        match names.resolve(&alias) {
+            None => store.insert(alias, name, password),
+            Some((owner, _)) if owner != name => {
+                warn!(%alias, account = %name, "alias is the name of another account, ignored");
+            }
+            Some(_) => {}
+        }
     }
     Ok(store)
 }
@@ -480,6 +491,29 @@ mod tests {
         let store = load_local_accounts(&path).unwrap();
         assert!(store.resolve("main").is_some());
         assert!(store.resolve("alias1").is_some());
+    }
+
+    #[test]
+    fn an_alias_does_not_hide_another_account() {
+        use secrecy::ExposeSecret;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("local_accounts.csv");
+        let rows = "main,old,box|bank\nMain,secret1,main\nalt,secret2,main|bank|mule\n";
+        std::fs::write(&path, rows).unwrap();
+        let store = load_local_accounts(&path).unwrap();
+        for (login, account, password) in [
+            ("main", "Main", "secret1"),
+            ("alt", "alt", "secret2"),
+            ("mule", "alt", "secret2"),
+            // As in v1, names that differ only in case are one account, and the
+            // last row counts.
+            ("box", "Main", "secret1"),
+            ("bank", "alt", "secret2"),
+        ] {
+            let (name, secret) = store.resolve(login).unwrap();
+            assert_eq!((name.as_str(), secret.expose_secret()), (account, password));
+        }
     }
 
     #[test]
